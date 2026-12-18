@@ -1,0 +1,110 @@
+# FalconChristmas/drogon -- drogon (and its trantor) as .debs for FPP 11,
+# published into FalconChristmas/fpp-apt's pool/fpp11 component.
+#
+# The fpp branch is an upstream release tag plus packaging/.  The packages keep
+# Debian's names (libdrogon1t64, libdrogon-dev, libtrantor1, libtrantor-dev)
+# with versions above Debian's, so they go ONLY into pool/fpp11, which FPP 11's
+# installer lists and earlier FPP versions do not: in pool/main an FPP 10
+# player would upgrade to them under an fppd built against Debian's 1.9.0.
+#
+# Requires repo secret FPP_APT_TOKEN: a token with contents:write on fpp-apt.
+name: build-deb
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ fpp ]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build in Debian trixie
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/out:/out" debian:trixie \
+            bash -c 'cp -a /src /build && /build/packaging/build-debs.sh --out /out --revision "1+fpp11.${{ github.run_number }}"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-${{ matrix.arch }}
+          path: out/*.deb
+
+  build-armhf:
+    # A Raspberry Pi OS (ARMv6) root, so the one armhf package also runs on a
+    # Pi Zero/1; ARMv6 code runs on the ARMv7 BeagleBones too, and the
+    # libraries it links have the same sonames there.  Debian's own armhf is
+    # ARMv7 and would fault on a Pi Zero.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Raspberry Pi OS trixie armhf root
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support
+          curl -fsSL https://archive.raspbian.org/raspbian.public.key | gpg --dearmor > "$RUNNER_TEMP/raspbian.gpg"
+          sudo debootstrap --arch=armhf --variant=minbase --keyring="$RUNNER_TEMP/raspbian.gpg" \
+            trixie /tmp/rootfs http://raspbian.raspberrypi.com/raspbian
+      - name: Build in it
+        run: |
+          sudo cp -a "$GITHUB_WORKSPACE" /tmp/rootfs/build
+          sudo cp /etc/resolv.conf /tmp/rootfs/etc/resolv.conf
+          sudo mount -t proc proc /tmp/rootfs/proc
+          sudo chroot /tmp/rootfs /build/packaging/build-debs.sh --out /out --jobs 4 --revision "1+fpp11.${{ github.run_number }}"
+          sudo umount /tmp/rootfs/proc
+          mkdir -p out && cp /tmp/rootfs/out/*.deb out/
+      - name: Check it is ARMv6
+        run: |
+          mkdir -p check && dpkg-deb -x out/libdrogon1t64_*_armhf.deb check
+          tag=$(readelf -A check/usr/lib/arm-linux-gnueabihf/libdrogon.so.1.* | grep -oE 'Tag_CPU_arch: v[0-9A-Za-z]+')
+          echo "libdrogon: $tag"
+          echo "$tag" | grep -q 'Tag_CPU_arch: v6' || { echo 'ERROR: not ARMv6 -- would fault on a Pi Zero/1'; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs-armhf
+          path: out/*.deb
+
+  publish:
+    # amd64 and arm64 publish even if armhf did not build: a player without
+    # this drogon keeps Debian's.
+    needs: [ build, build-armhf ]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: debs-*
+          path: out
+          merge-multiple: true
+      - name: Checkout fpp-apt (pool target)
+        uses: actions/checkout@v4
+        with:
+          repository: FalconChristmas/fpp-apt
+          path: fpp-apt
+          token: ${{ secrets.FPP_APT_TOKEN }}
+      - name: Add to pool/fpp11 and push
+        run: |
+          set -e
+          ls -l out/
+          mkdir -p fpp-apt/pool/fpp11/d/drogon fpp-apt/pool/fpp11/t/trantor
+          cp out/libdrogon*.deb fpp-apt/pool/fpp11/d/drogon/
+          cp out/libtrantor*.deb fpp-apt/pool/fpp11/t/trantor/
+          cd fpp-apt
+          git config user.name  "fpp-bot"
+          git config user.email "fpp-bot@users.noreply.github.com"
+          git add pool/fpp11
+          if git diff --cached --quiet; then echo "No pool changes."; exit 0; fi
+          git commit -m "drogon (fpp11): $(cd ../out && ls libdrogon1t64_*_amd64.deb | head -1)"
+          for i in 1 2 3; do git pull --rebase -q && git push && exit 0; sleep 5; done
+          exit 1
